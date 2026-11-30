@@ -39,7 +39,7 @@ import { DIGEST_TYPE, newDigestBody, removeEntry, upsertEntry, type DigestEntry 
 import { applyTidy, planTidy, undoTidy } from "./tidy.ts";
 import { ConflictError, type Note, type NoteRef, type Vault } from "./vault/vault.ts";
 
-export const VERSION = "0.28.0";
+export const VERSION = "0.29.0";
 
 type Handlers = { [K in Op]: (args: Requests[K]["in"], ctx?: OpContext) => Promise<Requests[K]["out"]> };
 
@@ -942,7 +942,7 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
         const data = { ...(existing?.data ?? { [fields.type]: "Config" }), settings: clean };
         const body =
           existing?.body ??
-          "# Tabbold browser settings\n\nThe Tabbold extension's settings, kept here so a copy of your vault restores them (Settings → Sync from vault). Edit freely; API keys are never stored here.\n";
+          "# Tabbold browser settings\n\nThe Tabbold extension's settings, kept here so a copy of your vault restores them (Options → Vault and files → Sync from vault). Edit freely; API keys are never stored here.\n";
         const note = await vault.write(SETTINGS_PATH, data, body);
         const commit = cfg.gitCommit ? await commitFile(cfg.vault, note.path, "tabbold: browser settings") : { committed: false };
         return { path: note.path, committed: commit.committed, changed: true };
