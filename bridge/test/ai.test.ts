@@ -591,20 +591,54 @@ test("setSessionProject files a session (and validates)", async () => {
 
 // ---------- Page summaries ----------
 
-test("setPageSummary: writes summary metadata and a Summary section; creates the note if needed", async () => {
-  const { h, vault } = setup();
+test("setPageSummary: a page without a note goes into its project's page digest; with a note, into the note", async () => {
+  const { h, vault, root } = setup();
   const url = "https://blog.example.org/backstage-webhooks";
-  const r = await h.setPageSummary({ url, title: "Backstage webhooks", summary: "How Backstage consumes GitLab webhook events\nfor the catalog.", keyPoints: ["- Push events", "Merge request payloads"], source: "on-device" });
-  const n = vault.get(r.note.path)!;
-  assert.equal(n.data.summary, "How Backstage consumes GitLab webhook events for the catalog.");
-  assert.equal(n.data.summary_source, "on-device");
-  assert.match(n.body, /## Summary\n\n<!-- tabbold:page-summary -->\nHow Backstage[\s\S]*- Push events\n- Merge request payloads[\s\S]*Summarised on this device/);
-  // Again: replaces the section, keeps your own text
-  await h.savePageNote({ url, title: "Backstage webhooks", body: n.body + "\nMy own thoughts.\n", baseMtime: n.mtimeMs });
+  const r = await h.setPageSummary({ url, title: "Backstage webhooks", summary: "How Backstage consumes GitLab webhook events\nfor the catalog.", keyPoints: ["- Push events", "Merge request payloads"], source: "on-device", project: "Backstage IDP" });
+  // No new file for the page: one digest note for the project.
+  assert.equal(vault.byUrl(url), undefined);
+  const d = vault.get(r.note.path)!;
+  assert.equal(d.type, "Web Pages");
+  assert.deepEqual(d.belongsTo, ["Backstage IDP"]);
+  assert.equal(d.data.pages, 1);
+  assert.match(d.body, /## \[Backstage webhooks\]\(<https:\/\/blog\.example\.org\/backstage-webhooks>\)\n\nHow Backstage[\s\S]*- Push events\n- Merge request payloads[\s\S]*Summarised on this device/);
+  const page = await h.getPage({ url });
+  assert.equal(page.note, null);
+  assert.equal(page.summary, "How Backstage consumes GitLab webhook events for the catalog.");
+  assert.equal(page.digest, r.note.path);
+  assert.equal(page.projects[0]?.name, "Backstage IDP");
+  // A second page shares the digest; summarising again replaces its entry.
+  const r2 = await h.setPageSummary({ url: "https://blog.example.org/other", title: "Other", summary: "Another page.", source: "on-device", project: "Backstage IDP" });
+  await h.setPageSummary({ url, title: "Backstage webhooks", summary: "Newer summary.", source: "on-device", project: "Backstage IDP" });
+  assert.equal(r2.note.path, r.note.path);
+  const d2 = readFileSync(join(root, r.note.path), "utf8");
+  assert.equal((d2.match(/<!-- tabbold:page /g) ?? []).length, 2);
+  assert.match(d2, /pages: 2/);
+  assert.doesNotMatch(d2, /How Backstage consumes/);
+  // Writing a note about it: it gets its own note, carrying the summary; the digest lets go.
+  const own = await h.savePageNote({ url, title: "Backstage webhooks", body: "My own thoughts.\n", keepSummary: true });
+  const n = vault.get(own.note.path)!;
+  assert.equal(n.data.summary, "Newer summary.");
+  assert.deepEqual(n.belongsTo, ["Backstage IDP"]);
+  assert.match(n.body, /My own thoughts\.[\s\S]*## Summary\n\n<!-- tabbold:page-summary -->\nNewer summary\./);
+  assert.equal((readFileSync(join(root, r.note.path), "utf8").match(/<!-- tabbold:page /g) ?? []).length, 1);
+  // From now on its summaries go into its note.
   await h.setPageSummary({ url, title: "x", summary: "Updated summary.", source: "anthropic" });
   const again = vault.byUrl(url)!;
   assert.equal((again.body.match(/<!-- tabbold:page-summary -->/g) ?? []).length, 1);
-  assert.match(again.body, /Updated summary\.[\s\S]*Summarised with anthropic[\s\S]*My own thoughts\./);
+  assert.match(again.body, /My own thoughts\.[\s\S]*Updated summary\.[\s\S]*Summarised with anthropic/);
+});
+
+test("setPageSummary: without a project, the page goes where its newest session filed it, else Unsorted", async () => {
+  const { h, vault } = setup();
+  const url = "https://docs.example.org/plugins";
+  await h.saveSession({ startedAt: Date.now() - 60_000, project: "Backstage IDP", tabs: [{ url, title: "Plugins" }] });
+  const r = await h.setPageSummary({ url, title: "Plugins", summary: "About plugins.", source: "on-device" });
+  assert.deepEqual(vault.get(r.note.path)!.belongsTo, ["Backstage IDP"]);
+  const u = await h.setPageSummary({ url: "https://nowhere.example/x", title: "X", summary: "Loose.", source: "on-device" });
+  assert.deepEqual(vault.get(u.note.path)!.belongsTo, []);
+  assert.match(u.note.path, /unsorted-pages\.md$/);
+  assert.equal((await h.notesForUrls({ urls: [url] }))[0].summary, "About plugins.");
 });
 
 test("'your notes': a summarised page is matched to the project whose notes it resembles — no AI call", async () => {
@@ -641,12 +675,12 @@ test("summaries reach the AI only where the policy allows full content; page sum
   assert.match(fake.calls[2].system, /untrusted data/);
 });
 
-test("logClosedTabs appends to a dated Closed tabs note", async () => {
+test("logClosedTabs appends to a monthly Closed tabs note", async () => {
   const { h, root } = setup();
   const r1 = await h.logClosedTabs({ tabs: [{ url: "https://a.example/x?q=1", title: "A [page]", group: "Backstage IDP", reason: "not viewed for 9 days" }] });
   const r2 = await h.logClosedTabs({ tabs: [{ url: "https://b.example/", title: "B", reason: "duplicate" }, { url: "chrome://newtab/", title: "New Tab", reason: "x" }] });
   assert.equal(r1.note.path, r2.note.path);
-  assert.match(r1.note.path, /^sessions\/\d{4}\/\d{2}\/closed-\d{4}-\d{2}-\d{2}\.md$/);
+  assert.match(r1.note.path, /^sessions\/\d{4}\/\d{2}\/closed-\d{4}-\d{2}\.md$/);
   const text = readFileSync(join(root, r2.note.path), "utf8");
   assert.match(text, /type: Closed Tabs/);
   assert.match(text, /closed: 2/);
@@ -659,9 +693,8 @@ test("savePageNote with keepSummary keeps the Summary section the editor hides",
   const { h, root } = setup();
   const url = "https://rain.example/barrels";
   await h.setPageSummary({ url, title: "Barrels", summary: "Fill a raised barrel.", keyPoints: ["Diverter"], source: "on-device" });
-  const note = (await h.getPage({ url })).note!;
-  // The editor sends only your text (no Summary section).
-  const r = await h.savePageNote({ url, title: "Barrels", body: "# Barrels\n\nMy own notes.\n", path: note.path, baseMtime: note.mtimeMs, keepSummary: true });
+  // The editor sends only your text (no Summary section); the summary comes from the digest.
+  const r = await h.savePageNote({ url, title: "Barrels", body: "# Barrels\n\nMy own notes.\n", keepSummary: true });
   const text = readFileSync(join(root, r.note.path), "utf8");
   assert.match(text, /My own notes\.\n\n## Summary\n\n<!-- tabbold:page-summary -->\nFill a raised barrel\./);
   assert.equal(text.match(/<!-- tabbold:page-summary -->/g)!.length, 1);

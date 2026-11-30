@@ -5,6 +5,7 @@ import { firstHeading, parse, stringify, wikilinks, type Frontmatter } from "./m
 import { normalizeUrl, safe } from "./paths.ts";
 import type { VaultProfile } from "./profile.ts";
 import type { Note, NoteRef } from "../api.ts";
+import { DIGEST_TYPE, parseDigest } from "../digest.ts";
 
 export type { Note, NoteRef };
 
@@ -12,6 +13,8 @@ interface Entry extends Note {
   size: number;
   normUrl?: string;
   host?: string;
+  /** For a page digest note: the pages it holds. */
+  pages?: ReturnType<typeof parseDigest>;
 }
 
 export class ConflictError extends Error {
@@ -81,11 +84,13 @@ export class Vault {
         /* not a URL */
       }
     }
+    const type = str(data[f.type]);
     return {
+      pages: type === DIGEST_TYPE ? parseDigest(body) : undefined,
       path: rel,
       name,
       title: str(data[f.title]) ?? firstHeading(body) ?? name,
-      type: str(data[f.type]),
+      type,
       status: str(data.status),
       url,
       normUrl: url ? normalizeUrl(url) : undefined,
@@ -123,6 +128,34 @@ export class Vault {
     const n = normalizeUrl(url);
     for (const e of this.entries.values()) if (e.normUrl === n) return toNote(e);
     return undefined;
+  }
+
+  /** A page's entry in a page digest note (summaries of pages without their own note). */
+  digestEntry(url: string): { path: string; title: string; summary: string; md: string; belongsTo: string[] } | undefined {
+    const n = normalizeUrl(url);
+    for (const e of this.entries.values()) {
+      const p = e.pages?.find((x) => x.norm === n);
+      if (p) return { path: e.path, title: p.title, summary: p.summary, md: p.md, belongsTo: e.belongsTo };
+    }
+    return undefined;
+  }
+
+  /** The page digest note for a project ("" = Unsorted), if there is one. */
+  digestFor(project: string): Note | undefined {
+    const key = project.trim().toLowerCase();
+    for (const e of this.entries.values()) {
+      if (e.type !== DIGEST_TYPE) continue;
+      const owner = (e.belongsTo[0] ?? "").toLowerCase();
+      if (owner === key) return toNote(e);
+    }
+    return undefined;
+  }
+
+  /** A page's summary, from its own note or a digest. */
+  summaryOf(url: string): string | undefined {
+    const own = this.byUrl(url)?.data.summary;
+    if (typeof own === "string" && own) return own;
+    return this.digestEntry(url)?.summary || undefined;
   }
 
   byHost(url: string, limit = 10): NoteRef[] {
@@ -191,10 +224,12 @@ export class Vault {
     const out = new Map<string, string[]>();
     for (const e of this.entries.values()) {
       const summary = typeof e.data.summary === "string" ? e.data.summary : "";
+      // A page digest counts each page it holds, like separate page notes did.
+      const texts = e.pages ? e.pages.map((x) => `${x.title} ${x.summary}`) : [`${e.title} ${summary}`];
       for (const p of e.belongsTo) {
         const k = p.toLowerCase();
         const list = out.get(k) ?? [];
-        if (list.length < 200) list.push(`${e.title} ${summary}`);
+        for (const t of texts) if (list.length < 200) list.push(t);
         out.set(k, list);
       }
     }
@@ -311,7 +346,7 @@ function toRef(e: Entry): NoteRef {
 }
 
 function toNote(e: Entry): Note {
-  const { size: _s, normUrl: _n, host: _h, ...note } = e;
+  const { size: _s, normUrl: _n, host: _h, pages: _p, ...note } = e;
   return note;
 }
 

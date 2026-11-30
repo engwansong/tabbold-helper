@@ -243,8 +243,8 @@ export class AiService {
   /** "You've filed this site under X before" — no AI needed. */
   /** The `summary:` of this page's note, if you summarised it. */
   summaryOf(url: string): string | undefined {
-    const v = this.vault.byUrl(url)?.data.summary;
-    return typeof v === "string" && v.trim() ? v.trim() : undefined;
+    const v = this.vault.summaryOf(url);
+    return v?.trim() || undefined;
   }
 
   /** "Your notes": a summarised page against what's filed under each project. */
@@ -400,8 +400,10 @@ export class AiService {
         continue;
       }
       const note = this.vault.byUrl(it.url);
-      const sum = lvl.level === "full" && typeof note?.data?.summary === "string" ? oneLine(note.data.summary as string).slice(0, 240) : "";
-      const target = note?.belongsTo[0];
+      const dig = note ? undefined : this.vault.digestEntry(it.url);
+      const own = lvl.level === "full" ? this.vault.summaryOf(it.url) : undefined;
+      const sum = own ? oneLine(own).slice(0, 240) : "";
+      const target = note?.belongsTo[0] ?? dig?.belongsTo[0];
       const project = target ? (this.vault.resolve(target)?.name ?? target) : "";
       const extra = [it.group && `group: ${oneLine(it.group).slice(0, 60)}`, project && `project: ${oneLine(project).slice(0, 60)}`, sum && `summary: ${sum}`].filter(Boolean).join("; ");
       allowed.push({ id: oneLine(it.id).slice(0, 12), host: lvl.host, line: `${oneLine(it.id).slice(0, 12)} | ${oneLine(it.title).slice(0, 160)} | ${redactUrl(it.url)}${extra ? ` | ${extra}` : ""}` });

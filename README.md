@@ -2,7 +2,7 @@
 
 The small program behind [Tabbold](https://tabbold.ewsme.com), the Chrome extension that sorts your tabs into projects and keeps notes on the pages you read. The extension can't write files on your computer; this helper does. It saves your notes and browsing sessions as plain Markdown in a folder you choose (made for [Tolaria](https://tolaria.md) vaults, works with any Markdown folder).
 
-**Version 0.27.1** · MIT licence · macOS and Linux · Node.js 20+
+**Version 0.28.0** · MIT licence · macOS and Linux · Node.js 20+
 
 ## Install
 

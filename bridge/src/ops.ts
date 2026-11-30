@@ -34,10 +34,12 @@ import {
   withoutPageSummary,
 } from "./session.ts";
 import { link, wikilinks } from "./vault/markdown.ts";
-import { safe, slugify } from "./vault/paths.ts";
+import { normalizeUrl, safe, slugify } from "./vault/paths.ts";
+import { DIGEST_TYPE, newDigestBody, removeEntry, upsertEntry, type DigestEntry } from "./digest.ts";
+import { applyTidy, planTidy, undoTidy } from "./tidy.ts";
 import { ConflictError, type Note, type NoteRef, type Vault } from "./vault/vault.ts";
 
-export const VERSION = "0.27.1";
+export const VERSION = "0.28.0";
 
 type Handlers = { [K in Op]: (args: Requests[K]["in"], ctx?: OpContext) => Promise<Requests[K]["out"]> };
 
@@ -156,7 +158,7 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
    * Only the managed block is rewritten; the rest of your note is untouched.
    * Best-effort: a failure here never fails the session save.
    */
-  async function linkSessionsInProject(projectName: string | undefined): Promise<void> {
+  async function linkSessionsInProject(projectName: string | undefined, opts: { noCommit?: boolean } = {}): Promise<void> {
     if (!projectName) return;
     try {
       await vault.refresh(true);
@@ -180,10 +182,76 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
       if ((readBlock(p.body, PROJECT_SESSIONS_START, PROJECT_SESSIONS_END) ?? "") === content) return;
       const body = replaceBlock(p.body, PROJECT_SESSIONS_START, PROJECT_SESSIONS_END, content, "Sessions");
       const note = await vault.write(p.path, p.data, body);
-      if (cfg.gitCommit) await commitFile(cfg.vault, note.path, `tabbold: sessions list for ${p.name}`);
+      if (cfg.gitCommit && !opts.noCommit) await commitFile(cfg.vault, note.path, `tabbold: sessions list for ${p.name}`);
     } catch (err) {
       console.error("tabbold: couldn't update project sessions list", err);
     }
+  }
+
+  /** Today's (the start's local day) finished Session note for this project ("" = Unsorted), newest first. */
+  function sameDaySession(project: string, startedAt: number): Note | undefined {
+    const day = localStamp(startedAt).slice(0, 10);
+    const key = canonicalProject(project).toLowerCase();
+    return vault
+      .ofType(types.session)
+      .map((r) => vault.get(r.path)!)
+      .filter((n) => n && n.data.status === "done" && str(n.data.start_date)?.slice(0, 10) === day && canonicalProject(n.belongsTo[0]).toLowerCase() === key)
+      .sort((a, b) => String(b.data.start_date).localeCompare(String(a.data.start_date)))[0];
+  }
+
+  // ---------- Page digests (one note of page summaries per project) ----------
+
+  /** A project's note name, as written in belongs_to ("" = Unsorted). */
+  function canonicalProject(p: string | undefined): string {
+    const name = (p ?? "").replace(/^\[\[|\]\]$/g, "").trim();
+    if (!name) return "";
+    return vault.resolve(name)?.name ?? name;
+  }
+
+  /** The project a page was last visited under: the newest Session note listing it. */
+  function projectForPage(url: string): string {
+    const norm = normalizeUrl(url);
+    const host = hostOf(url);
+    let best: { ms: number; p: string } | undefined;
+    for (const r of vault.ofType(types.session)) {
+      const n = vault.get(r.path);
+      if (!n?.belongsTo[0] || !n.body.includes(host)) continue;
+      if (best && n.mtimeMs <= best.ms) continue;
+      if (parseTabs(readBlock(n.body, TABS_START, TABS_END)).some((t) => normalizeUrl(t.url) === norm)) best = { ms: n.mtimeMs, p: n.belongsTo[0] };
+    }
+    return canonicalProject(best?.p);
+  }
+
+  /** Put a page's summary in its project's digest note (creating it). Under the write lock. Returns the digest's path. */
+  async function writeDigestEntry(project: string, entry: DigestEntry): Promise<Note> {
+    const norm = normalizeUrl(entry.url);
+    // Moving projects: take it out of any other digest first.
+    const prev = vault.digestEntry(entry.url);
+    const target = vault.digestFor(project);
+    if (prev && prev.path !== target?.path) {
+      const old = vault.get(prev.path);
+      if (old) {
+        const body = removeEntry(old.body, norm);
+        await vault.write(old.path, { ...old.data, pages: Math.max(0, Number(old.data.pages ?? 1) - 1) }, body);
+      }
+    }
+    const path = target?.path ?? (await vault.freePath(cfg.webFolder, slugify(`${project || "unsorted"} pages`)));
+    const data: Record<string, unknown> = target ? { ...target.data } : { [fields.type]: DIGEST_TYPE, ...(project ? { [fields.belongsTo]: link(project) } : {}) };
+    const body = upsertEntry(target?.body ?? newDigestBody(project), entry);
+    data.pages = (body.match(/<!-- tabbold:page /g) ?? []).length;
+    return vault.write(path, data, body);
+  }
+
+  /** A page is getting its own note: take its summary out of the digest. Under the write lock. */
+  async function takeFromDigest(url: string): Promise<{ md: string; summary: string; project: string; digestPath: string } | undefined> {
+    const e = vault.digestEntry(url);
+    if (!e) return undefined;
+    const d = vault.get(e.path);
+    if (d) {
+      const body = removeEntry(d.body, normalizeUrl(url));
+      await vault.write(d.path, { ...d.data, pages: (body.match(/<!-- tabbold:page /g) ?? []).length }, body);
+    }
+    return { md: e.md, summary: e.summary, project: e.belongsTo[0] ?? "", digestPath: e.path };
   }
 
   const handlers: Handlers = {
@@ -203,7 +271,9 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
       requireString(url, "url");
       await vault.refresh();
       const note = vault.byUrl(url) ?? null;
-      const ctx: PageContext = { note, projects: [], related: [], sameSite: [] };
+      const dig = note ? undefined : vault.digestEntry(url);
+      const own = typeof note?.data.summary === "string" && note.data.summary ? (note.data.summary as string) : undefined;
+      const ctx: PageContext = { note, projects: [], related: [], sameSite: [], summary: own ?? dig?.summary, digest: dig?.path };
       const seen = new Set<string>();
       const add = (list: NoteRef[], ref: NoteRef | undefined) => {
         if (!ref || seen.has(ref.path) || ref.path === note?.path) return;
@@ -215,6 +285,8 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
         for (const r of note.relatedTo) add(ctx.related, vault.resolve(r));
         for (const r of vault.linkingTo(note.name, 20)) add(ctx.related, r);
         for (const p of note.belongsTo) for (const r of vault.linkingTo(p, 10)) add(ctx.related, r);
+      } else if (dig) {
+        for (const p of dig.belongsTo) add(ctx.projects, vault.resolve(p));
       }
       for (const r of vault.byHost(url, 8)) add(ctx.sameSite, r);
       return ctx;
@@ -264,6 +336,12 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
           data = { [fields.type]: types.webResource, [fields.url]: input.url };
         }
       }
+      // Its summary was in a page digest: it moves into the new note.
+      const promoted = isNew ? await takeFromDigest(input.url) : undefined;
+      if (promoted) {
+        data.summary = promoted.summary;
+        if (input.project === undefined && promoted.project) data[fields.belongsTo] = link(promoted.project);
+      }
 
       if (input.project !== undefined) {
         if (input.project === "") delete data[fields.belongsTo];
@@ -283,11 +361,12 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
       if (isNew && !/^\s*#\s/.test(body)) {
         body = `# ${input.title || hostOf(input.url)}\n\n${body}`;
       }
+      if (promoted) body = replaceBlock(body, PAGE_SUMMARY_START, PAGE_SUMMARY_END, promoted.md, "Summary");
       if (body && !body.endsWith("\n")) body += "\n";
 
       const note = await vault.write(path, data, body, isNew ? undefined : input.baseMtime);
       const commit = cfg.gitCommit
-        ? await commitFile(cfg.vault, note.path, `tabbold: ${isNew ? "add" : "update"} ${note.title}`)
+        ? await commitFiles(cfg.vault, [note.path, ...(promoted ? [promoted.digestPath] : [])], `tabbold: ${isNew ? "add" : "update"} ${note.title}`)
         : { committed: false, reason: "disabled" };
       return { note, committed: commit.committed, commitNote: commit.reason };
     },
@@ -321,10 +400,16 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
         if (input.project) data[fields.belongsTo] = link(input.project);
         body = `# ${title}\n`;
       }
+      const promoted = existing ? undefined : await takeFromDigest(input.url);
+      if (promoted) {
+        data.summary = promoted.summary;
+        if (!data[fields.belongsTo] && promoted.project) data[fields.belongsTo] = link(promoted.project);
+        body = replaceBlock(body, PAGE_SUMMARY_START, PAGE_SUMMARY_END, promoted.md, "Summary");
+      }
       body += `\n${quote}\n`;
       const note = await vault.write(path, data, body);
       const commit = cfg.gitCommit
-        ? await commitFile(cfg.vault, note.path, `tabbold: quote from ${note.title}`)
+        ? await commitFiles(cfg.vault, [note.path, ...(promoted ? [promoted.digestPath] : [])], `tabbold: quote from ${note.title}`)
         : { committed: false, reason: "disabled" };
       return { note, committed: commit.committed, commitNote: commit.reason };
     },
@@ -592,6 +677,7 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
         let path: string;
         let data: Record<string, unknown>;
         let body: string;
+        let reused: Note | undefined;
         const existing = input.path ? vault.get(input.path) : undefined;
         if (input.path && !existing) {
           throw Object.assign(new Error(`The Session note ${input.path} was moved or deleted`), { code: "NOTE_MISSING" });
@@ -619,6 +705,17 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
           }
           // Tab-only updates touch just Tabbold-managed parts and are merged into
           // the freshly read file, so they never need a conflict check.
+        } else if (input.reuseDay && (reused = sameDaySession(input.project ?? "", input.startedAt))) {
+          // One Session note per project per day: carry on in today's finished one.
+          path = reused.path;
+          data = { ...reused.data };
+          const old = parseTabs(readBlock(reused.body, TABS_START, TABS_END));
+          const have = new Set(old.map((t) => t.url));
+          body = replaceBlock(reused.body, TABS_START, TABS_END, renderTabs([...old, ...tabs.filter((t) => !have.has(t.url))], noteFor), "Pages");
+          if (input.notes?.trim()) {
+            const cur = readBlock(reused.body, NOTES_START, NOTES_END) ?? "";
+            body = replaceBlock(body, NOTES_START, NOTES_END, [cur.trim(), input.notes.trim()].filter(Boolean).join("\n\n"), "Notes");
+          }
         } else {
           const label = input.project ? slugify(input.project, 50) : "session";
           path = await vault.freePath(sessionFolder(cfg.sessionFolder, input.startedAt), sessionSlug(input.startedAt, label));
@@ -632,10 +729,10 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
           if (input.project === "") delete data[fields.belongsTo];
           else data[fields.belongsTo] = link(input.project);
         }
-        const wasDone = existing?.data.status === "done";
+        const wasDone = (existing ?? reused)?.data.status === "done";
         data.status = input.endedAt ? "done" : "active";
         // Keep the original start when resuming an existing session.
-        if (!existing || !data.start_date) data.start_date = localStamp(input.startedAt);
+        if ((!existing && !reused) || !data.start_date) data.start_date = localStamp(input.startedAt);
         if (input.endedAt) data.end_date = localStamp(input.endedAt);
         else delete data.end_date; // active again (resumed)
         // Union with links the user added themselves.
@@ -658,7 +755,7 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
         for (const k of Object.keys(data)) if (!(k in ordered)) ordered[k] = data[k];
 
         const note = await vault.write(path, ordered, body);
-        const verb = !existing ? "start" : input.endedAt ? "end" : wasDone ? "resume" : "update";
+        const verb = reused ? "resume" : !existing ? "start" : input.endedAt ? "end" : wasDone ? "resume" : "update";
         if (input.linkInProject && verb !== "update") await linkSessionsInProject(note.belongsTo[0]);
         const commit = cfg.gitCommit
           ? await commitFile(cfg.vault, note.path, `tabbold: ${verb} session ${input.project || note.belongsTo[0] || "unsorted"}`)
@@ -688,6 +785,46 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
       return ai.askTabs({ question: question.slice(0, 500), history, items }, ctx);
     },
 
+    async tidyVault(input) {
+      return writeLock(async () => {
+        await vault.refresh(true);
+        const plan = planTidy(vault, cfg);
+        const summary = {
+          pages: plan.pages.length,
+          digests: new Set(plan.pages.map((p) => p.project.toLowerCase())).size,
+          sessions: plan.sessions.reduce((n, x) => n + x.merge.length, 0),
+          sessionDays: plan.sessions.length,
+          closed: plan.closed.reduce((n, c) => n + c.from.length, 0),
+          months: plan.closed.length,
+          before: plan.before,
+          after: plan.after,
+        };
+        if (!input?.apply) return { ...summary, applied: false };
+        if (!summary.pages && !summary.sessions && !summary.closed) return { ...summary, applied: false };
+        const m = await applyTidy(vault, cfg, plan, async (projects, before) => {
+          for (const name of projects) {
+            const p = vault.resolve(name);
+            if (!p || !p.body.includes(PROJECT_SESSIONS_START)) continue; // only lists you turned on
+            await before(p.path);
+            await linkSessionsInProject(name, { noCommit: true });
+          }
+        });
+        const commit = cfg.gitCommit ? await commitFiles(cfg.vault, m.touched, `tabbold: tidy vault (${summary.before} → ${summary.after} files)`) : { committed: false };
+        return { ...summary, applied: true, id: m.id, committed: commit.committed };
+      });
+    },
+
+    async undoTidy(input) {
+      requireString(input?.id, "id");
+      return writeLock(async () => {
+        const r = await undoTidy(vault, cfg, input.id).catch((err: Error) => {
+          throw badRequest(err.message);
+        });
+        const commit = cfg.gitCommit ? await commitFiles(cfg.vault, r.restored, "tabbold: undo tidy vault") : { committed: false };
+        return { restored: r.restored.length, committed: commit.committed };
+      });
+    },
+
     async logClosedTabs(input) {
       if (!Array.isArray(input?.tabs) || input.tabs.length === 0) throw badRequest("tabs must be a non-empty array");
       const clean = (v: unknown, max: number) => String(v ?? "").replace(/[\r\n\t]+/g, " ").trim().slice(0, max);
@@ -701,13 +838,15 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
         const now = new Date();
         const stamp = localStamp(now.getTime());
         const day = stamp.slice(0, 10);
-        const path = `${cfg.sessionFolder}/${day.slice(0, 4)}/${day.slice(5, 7)}/closed-${day}.md`;
+        // One Closed tabs note per month (it used to be per day; those still work).
+        const month = day.slice(0, 7);
+        const path = `${cfg.sessionFolder}/${day.slice(0, 4)}/${day.slice(5, 7)}/closed-${month}.md`;
         const existing = vault.get(path);
-        const data: Record<string, unknown> = existing ? { ...existing.data } : { [fields.type]: "Closed Tabs", date: day };
+        const data: Record<string, unknown> = existing ? { ...existing.data } : { [fields.type]: "Closed Tabs", date: month };
         data.closed = (typeof data.closed === "number" ? data.closed : 0) + tabs.length;
         const lines = tabs.map((t) => `- [${t.title}](<${t.url}>)` + [t.reason, t.group ? `was in “${t.group}”` : ""].filter(Boolean).map((x) => ` · ${x}`).join(""));
-        const head = existing?.body ?? `# Closed tabs — ${day}\n\nTabs you closed with Tabbold. Open a link to bring a page back.\n`;
-        const body = `${head.replace(/\s*$/, "")}\n\n## ${stamp.slice(11, 16)}\n\n${lines.join("\n")}\n`;
+        const head = existing?.body ?? `# Closed tabs — ${month}\n\nTabs you closed with Tabbold. Open a link to bring a page back.\n`;
+        const body = `${head.replace(/\s*$/, "")}\n\n## ${day} ${stamp.slice(11, 16)}\n\n${lines.join("\n")}\n`;
         const note = await vault.write(path, data, body);
         const commit = cfg.gitCommit ? await commitFile(cfg.vault, note.path, `tabbold: closed ${tabs.length} tab${tabs.length === 1 ? "" : "s"}`) : { committed: false, reason: "disabled" };
         return { note, committed: commit.committed, commitNote: commit.reason };
@@ -728,6 +867,17 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
         await vault.refresh(true);
         const existing = vault.byUrl(input.url);
         const title = String(input.title ?? "").trim() || hostOf(input.url);
+        const stampLine = `_${source === "on-device" ? "Summarised on this device" : `Summarised with ${source}`} · ${localStamp(Date.now()).replace("T", " ")}_`;
+        if (!existing && cfg.pageDigests !== false) {
+          // No note of its own: the summary goes in its project's page digest, not a new file.
+          const project = canonicalProject(input.project) || canonicalProject(vault.digestEntry(input.url)?.belongsTo[0]) || projectForPage(input.url);
+          const md = [summary, ...(points.length ? ["", ...points.map((p) => `- ${p}`)] : []), "", stampLine].join("\n");
+          const prev = vault.digestEntry(input.url);
+          const note = await writeDigestEntry(project, { url: input.url, title, md });
+          const touched = [...new Set([note.path, ...(prev && prev.path !== note.path ? [prev.path] : [])])];
+          const commit = cfg.gitCommit ? await commitFiles(cfg.vault, touched, `tabbold: summary of ${title}`) : { committed: false, reason: "disabled" };
+          return { note, committed: commit.committed, commitNote: commit.reason };
+        }
         const path = existing?.path ?? (await vault.freePath(cfg.webFolder, slugify(title)));
         const data: Record<string, unknown> = existing ? { ...existing.data } : { [fields.type]: types.webResource, [fields.url]: input.url };
         data.summary = summary;
@@ -750,8 +900,8 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
         .slice(0, 300)
         .map((url) => {
           const n = vault.byUrl(url);
-          const target = n?.belongsTo[0];
-          const summary = typeof n?.data?.summary === "string" ? (n.data.summary as string).slice(0, 400) : undefined;
+          const target = n?.belongsTo[0] ?? (n ? undefined : vault.digestEntry(url)?.belongsTo[0]);
+          const summary = vault.summaryOf(url)?.slice(0, 400);
           return { url, path: n?.path, project: target ? (vault.resolve(target)?.name ?? target) : undefined, summary };
         });
     },

@@ -30,6 +30,10 @@ export interface PageContext {
   related: NoteRef[];
   /** Other notes about pages on the same site — a hint when there's no note yet. */
   sameSite: NoteRef[];
+  /** The page's summary, from its note or (no note yet) its project's page digest. */
+  summary?: string;
+  /** Path of the page digest holding its summary, when it has no note of its own. */
+  digest?: string;
 }
 
 export interface SavePageNoteInput {
@@ -137,6 +141,8 @@ export interface SaveSessionInput {
    * plain update is not written (the result says so, and the session ends).
    */
   tabsBase?: string[];
+  /** Starting: carry on in today's finished Session note for the same project instead of a new file. */
+  reuseDay?: boolean;
 }
 
 /** A Session note as it is on disk now, for running sessions to follow. */
@@ -217,14 +223,26 @@ export interface Requests {
   /** Store a page summary in its note: `summary:` in the frontmatter and a Summary section. Creates the note if needed. */
   /**
    * Record tabs Tabbold is about to close (you asked) in a dated "Closed tabs"
-   * note, so nothing is lost: sessions/YYYY/MM/closed-YYYY-MM-DD.md.
+   * note, so nothing is lost: sessions/YYYY/MM/closed-YYYY-MM.md (one per month).
    */
+  /**
+   * Tidy vault: fold summary-only page notes into per-project page digests,
+   * merge same-day finished Session notes per project, and daily Closed tabs
+   * notes into monthly ones. Without apply it only counts. Replaced files move
+   * to .tabbold/tidy/<id>/ (Undo restores them exactly).
+   */
+  tidyVault: {
+    in: { apply?: boolean };
+    out: { pages: number; digests: number; sessions: number; sessionDays: number; closed: number; months: number; before: number; after: number; applied: boolean; id?: string; committed?: boolean };
+  };
+  undoTidy: { in: { id: string }; out: { restored: number; committed?: boolean } };
   logClosedTabs: {
     in: { tabs: { url: string; title: string; group?: string; reason: string }[] };
     out: SaveResult;
   };
   setPageSummary: {
-    in: { url: string; title: string; summary: string; keyPoints?: string[]; source: string };
+    /** project: where the page was being used (the tab's session), for its page digest. */
+    in: { url: string; title: string; summary: string; keyPoints?: string[]; source: string; project?: string };
     out: SaveResult;
   };
   /** For each URL: the project its page note is filed under (resolved to the Project note's name), if any. */

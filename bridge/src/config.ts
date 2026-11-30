@@ -50,6 +50,11 @@ export interface Config {
   vault: string;
   /** Commit each write to git when the vault is a git repo. Default true. */
   gitCommit: boolean;
+  /**
+   * Summaries of pages without a note of their own go into one "pages" note per
+   * project instead of one file per page. Default true.
+   */
+  pageDigests?: boolean;
   /** Folder (relative to vault) for new Web Resource notes. */
   webFolder: string;
   /** Folder (relative to vault) for Session notes; YYYY/MM subfolders are added. */
@@ -89,6 +94,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   return {
     vault: resolve(vault.replace(/^~(?=$|\/)/, homedir())),
     gitCommit: overrides.gitCommit ?? fileCfg.gitCommit ?? true,
+    pageDigests: overrides.pageDigests ?? fileCfg.pageDigests ?? true,
     webFolder: overrides.webFolder ?? fileCfg.webFolder ?? "web",
     sessionFolder: overrides.sessionFolder ?? fileCfg.sessionFolder ?? "sessions",
     projectFolder: overrides.projectFolder ?? fileCfg.projectFolder ?? "",
