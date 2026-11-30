@@ -37,7 +37,7 @@ import { link, wikilinks } from "./vault/markdown.ts";
 import { safe, slugify } from "./vault/paths.ts";
 import { ConflictError, type Note, type NoteRef, type Vault } from "./vault/vault.ts";
 
-export const VERSION = "0.27.0";
+export const VERSION = "0.27.1";
 
 type Handlers = { [K in Op]: (args: Requests[K]["in"], ctx?: OpContext) => Promise<Requests[K]["out"]> };
 
