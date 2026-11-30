@@ -37,7 +37,7 @@ import { link, wikilinks } from "./vault/markdown.ts";
 import { safe, slugify } from "./vault/paths.ts";
 import { ConflictError, type Note, type NoteRef, type Vault } from "./vault/vault.ts";
 
-export const VERSION = "0.24.2";
+export const VERSION = "0.27.0";
 
 type Handlers = { [K in Op]: (args: Requests[K]["in"], ctx?: OpContext) => Promise<Requests[K]["out"]> };
 
@@ -674,6 +674,20 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
       return ai.summarisePage({ url: input.url, title: String(input.title ?? ""), text: input.text }, ctx);
     },
 
+    async askTabs(input, ctx) {
+      const question = typeof input?.question === "string" ? input.question.trim() : "";
+      if (!question) throw badRequest("question is required");
+      if (!Array.isArray(input.items)) throw badRequest("items must be an array");
+      const items = input.items
+        .filter((i) => typeof i?.id === "string" && typeof i.url === "string" && /^https?:\/\//i.test(i.url))
+        .slice(0, 400)
+        .map((i) => ({ id: i.id, url: i.url, title: String(i.title ?? ""), group: typeof i.group === "string" ? i.group : undefined }));
+      const history = Array.isArray(input.history)
+        ? input.history.filter((t) => (t?.role === "user" || t?.role === "assistant") && typeof t.text === "string").slice(-6)
+        : [];
+      return ai.askTabs({ question: question.slice(0, 500), history, items }, ctx);
+    },
+
     async logClosedTabs(input) {
       if (!Array.isArray(input?.tabs) || input.tabs.length === 0) throw badRequest("tabs must be a non-empty array");
       const clean = (v: unknown, max: number) => String(v ?? "").replace(/[\r\n\t]+/g, " ").trim().slice(0, max);
@@ -737,7 +751,8 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
         .map((url) => {
           const n = vault.byUrl(url);
           const target = n?.belongsTo[0];
-          return { url, path: n?.path, project: target ? (vault.resolve(target)?.name ?? target) : undefined };
+          const summary = typeof n?.data?.summary === "string" ? (n.data.summary as string).slice(0, 400) : undefined;
+          return { url, path: n?.path, project: target ? (vault.resolve(target)?.name ?? target) : undefined, summary };
         });
     },
 

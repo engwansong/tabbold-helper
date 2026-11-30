@@ -6,7 +6,7 @@ import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 export interface AuditEntry {
-  op: "suggestProject" | "summariseSession" | "summarisePage";
+  op: "suggestProject" | "summariseSession" | "summarisePage" | "askTabs";
   provider: string;
   model: string;
   hosts: string[];

@@ -228,7 +228,7 @@ export interface Requests {
     out: SaveResult;
   };
   /** For each URL: the project its page note is filed under (resolved to the Project note's name), if any. */
-  notesForUrls: { in: { urls: string[] }; out: { url: string; project?: string; path?: string }[] };
+  notesForUrls: { in: { urls: string[] }; out: { url: string; project?: string; path?: string; summary?: string }[] };
   /** Running sessions: how their notes look on disk now. `startedAt` helps find moved notes. */
   sessionState: { in: { sessions: { path: string; startedAt?: number }[] }; out: SessionNoteState[] };
   /** Browser settings kept in the vault (config/browser-settings.md), if any. */
@@ -266,6 +266,15 @@ export interface Requests {
   appendPageNote: {
     in: { url: string; title: string; text: string; project?: string };
     out: SaveResult;
+  };
+  /**
+   * "Ask" across open tabs: which fit the request? AI only (the extension
+   * tries Chrome's on-device model first). "never" sites are left out; a
+   * page note's summary is sent only when its site policy is "full".
+   */
+  askTabs: {
+    in: { question: string; history?: { role: "user" | "assistant"; text: string }[]; items: { id: string; url: string; title: string; group?: string }[] };
+    out: { matches: { id: string; why: string }[]; omitted: number; provider: string };
   };
   suggestProject: { in: SuggestInput; out: Suggestion };
   /** Classify many tabs at once; AI (if allowed) is asked once per 40 pages. */

@@ -672,3 +672,31 @@ test("savePageNote with keepSummary keeps the Summary section the editor hides",
   assert.equal(t2.match(/<!-- tabbold:page-summary -->/g)!.length, 1);
   assert.match(t2, /More\.\n\n## Summary/);
 });
+
+test("askTabs: picks come back checked; 'never' sites stay out; summaries only for 'full'", async () => {
+  const fake = fakeProvider({ matches: [{ id: "t1", why: "interview prep" }, { id: "t9", why: "made up" }, { id: "t1", why: "dup" }, { id: "t2", why: "rubric" }] });
+  const policy = `---\ndefault: metadata-only\nfull:\n  - open.example.org\nnever:\n  - bank.example.org\n---\n`;
+  const { h } = setup({ provider: fake, extra: { "config/browser-ai.md": policy } });
+  await h.setPageSummary({ url: "https://open.example.org/a", title: "Open", summary: "Software engineer interview loop", source: "on-device" });
+  await h.setPageSummary({ url: "https://meta.example.org/b", title: "Meta", summary: "Secret summary text here", source: "on-device" });
+  const r = await h.askTabs({
+    question: "swe interview process",
+    history: [{ role: "user", text: "earlier question" }],
+    items: [
+      { id: "t1", url: "https://open.example.org/a", title: "Open", group: "Hiring" },
+      { id: "t5", url: "https://open.example.org/c?token=abc", title: "Other" },
+      { id: "t2", url: "https://meta.example.org/b", title: "Meta" },
+      { id: "t3", url: "https://bank.example.org/acct", title: "My bank" },
+      { id: "t4", url: "chrome://settings", title: "Settings" },
+    ],
+  });
+  assert.deepEqual(r.matches, [{ id: "t1", why: "interview prep" }, { id: "t2", why: "rubric" }]);
+  assert.equal(r.omitted, 1);
+  const call = fake.calls[0];
+  assert.match(call.user, /<request>swe interview process<\/request>/);
+  assert.match(call.user, /User: earlier question/);
+  assert.match(call.user, /t1 \| Open \| https:\/\/open\.example\.org\/a \| group: Hiring; summary: Software engineer interview loop/);
+  assert.doesNotMatch(call.user, /token=abc|Secret summary|bank\.example|chrome:/);
+  assert.match(call.system, /untrusted data/);
+  await assert.rejects(h.askTabs({ question: " ", items: [] }), /question is required/);
+});
