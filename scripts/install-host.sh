@@ -23,8 +23,8 @@ set -euo pipefail
 
 HOST_NAME="sg.wansong.tabbold_bridge"
 DEFAULT_EXT_ID="coonaopbmjcleifechgadaobndnhifmd"   # developer build (manifest "key")
-# The Chrome Web Store assigns its own ID on first upload; put it here once known.
-STORE_EXT_ID="${TABBOLD_STORE_EXT_ID:-}"
+# The Chrome Web Store build's ID (assigned by the Store on first upload).
+STORE_EXT_ID="${TABBOLD_STORE_EXT_ID:-iodgnmgokdfiecjopegcbefjnbkpmkmi}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 VAULT=""
