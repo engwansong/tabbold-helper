@@ -33,13 +33,13 @@ import {
   pageSummarySection,
   withoutPageSummary,
 } from "./session.ts";
-import { link, wikilinks } from "./vault/markdown.ts";
+import { firstHeading, link, wikilinks } from "./vault/markdown.ts";
 import { normalizeUrl, safe, slugify } from "./vault/paths.ts";
 import { DIGEST_TYPE, newDigestBody, removeEntry, upsertEntry, type DigestEntry } from "./digest.ts";
 import { applyTidy, planTidy, undoTidy } from "./tidy.ts";
 import { ConflictError, type Note, type NoteRef, type Vault } from "./vault/vault.ts";
 
-export const VERSION = "0.29.0";
+export const VERSION = "0.31.0";
 
 type Handlers = { [K in Op]: (args: Requests[K]["in"], ctx?: OpContext) => Promise<Requests[K]["out"]> };
 
@@ -128,6 +128,7 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
       path: n.path,
       exists: true,
       project: n.belongsTo[0],
+      name: sessionName(n),
       status: str(n.data.status),
       end: str(n.data.end_date),
       pages: parseTabs(readBlock(n.body, TABS_START, TABS_END)),
@@ -175,7 +176,8 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
         const gist = gistOf(readBlock(n.body, SUMMARY_START, SUMMARY_END));
         const when = String(n.data.start_date ?? "").replace("T", " ");
         const live = n.data.status === "active" ? " · running" : "";
-        return `- [[${n.name}]] · ${when} · ${pages} page${pages === 1 ? "" : "s"}${live}${gist ? ` · ${gist}` : ""}`;
+        const named = sessionName(n);
+        return `- [[${n.name}${named ? `|${named}` : ""}]] · ${when} · ${pages} page${pages === 1 ? "" : "s"}${live}${gist ? ` · ${gist}` : ""}`;
       });
       if (sessions.length > 10) lines.push(`- …and ${sessions.length - 10} earlier`);
       const content = lines.length ? lines.join("\n") : "_No sessions yet._";
@@ -189,13 +191,33 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
   }
 
   /** Today's (the start's local day) finished Session note for this project ("" = Unsorted), newest first. */
-  function sameDaySession(project: string, startedAt: number): Note | undefined {
+  /** A session's own name: its `title` field, if Tabbold or you set one. */
+  function sessionName(n: Note): string | undefined {
+    const t = str(n.data[fields.title])?.trim();
+    return t || undefined;
+  }
+
+  function defaultSessionHeading(project: string | undefined, startedAt: number): string {
+    const p = (project ?? "").replace(/^\[\[|\]\]$/g, "");
+    return `Session: ${p || "Unsorted"} — ${localStamp(startedAt).replace("T", " ")}`;
+  }
+
+  function sameDaySession(project: string, startedAt: number, name = ""): Note | undefined {
     const day = localStamp(startedAt).slice(0, 10);
     const key = canonicalProject(project).toLowerCase();
+    // Only carry on in a note for the same project AND the same session name.
+    const nm = name.trim().toLowerCase();
     return vault
       .ofType(types.session)
       .map((r) => vault.get(r.path)!)
-      .filter((n) => n && n.data.status === "done" && str(n.data.start_date)?.slice(0, 10) === day && canonicalProject(n.belongsTo[0]).toLowerCase() === key)
+      .filter(
+        (n) =>
+          n &&
+          n.data.status === "done" &&
+          str(n.data.start_date)?.slice(0, 10) === day &&
+          canonicalProject(n.belongsTo[0]).toLowerCase() === key &&
+          (sessionName(n) ?? "").toLowerCase() === nm,
+      )
       .sort((a, b) => String(b.data.start_date).localeCompare(String(a.data.start_date)))[0];
   }
 
@@ -447,6 +469,7 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
         .map((n) => ({
           path: n.path,
           name: n.name,
+          ...(sessionName(n) ? { title: sessionName(n) } : {}),
           status: str(n.data.status),
           start: str(n.data.start_date),
           end: str(n.data.end_date),
@@ -705,7 +728,7 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
           }
           // Tab-only updates touch just Tabbold-managed parts and are merged into
           // the freshly read file, so they never need a conflict check.
-        } else if (input.reuseDay && (reused = sameDaySession(input.project ?? "", input.startedAt))) {
+        } else if (input.reuseDay && (reused = sameDaySession(input.project ?? "", input.startedAt, input.name ?? ""))) {
           // One Session note per project per day: carry on in today's finished one.
           path = reused.path;
           data = { ...reused.data };
@@ -717,11 +740,24 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
             body = replaceBlock(body, NOTES_START, NOTES_END, [cur.trim(), input.notes.trim()].filter(Boolean).join("\n\n"), "Notes");
           }
         } else {
-          const label = input.project ? slugify(input.project, 50) : "session";
+          const name = input.name?.trim();
+          const label = name ? slugify(name, 50) : input.project ? slugify(input.project, 50) : "session";
           path = await vault.freePath(sessionFolder(cfg.sessionFolder, input.startedAt), sessionSlug(input.startedAt, label));
-          const title = `Session: ${input.project ?? "Unsorted"} — ${localStamp(input.startedAt).replace("T", " ")}`;
           data = {};
-          body = newSessionBody(title, tabsMd, input.notes ?? "");
+          body = newSessionBody(name || defaultSessionHeading(input.project, input.startedAt), tabsMd, input.notes ?? "");
+        }
+
+        // The session's own name: the title field, and the heading if it was Tabbold's.
+        if (input.name !== undefined) {
+          const name = input.name.trim().slice(0, 120);
+          const before = sessionName({ data } as Note);
+          const heading = firstHeading(body);
+          const auto = defaultSessionHeading(input.project ?? (existing ?? reused)?.belongsTo[0], input.startedAt);
+          if (name) data[fields.title] = name;
+          else delete data[fields.title];
+          if (heading !== undefined && (heading === before || /^Session: /.test(heading))) {
+            body = body.replace(/^# .*$/m, `# ${(name || auto).replace(/\n/g, " ")}`);
+          }
         }
 
         data[fields.type] = types.session;
@@ -749,13 +785,14 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
         }
 
         // Keep Tabbold's fields in a readable order; anything else follows as it was.
-        const order = [fields.type, fields.belongsTo, "status", "start_date", "end_date", "has"];
+        const order = [fields.title, fields.type, fields.belongsTo, "status", "start_date", "end_date", "has"];
         const ordered: Record<string, unknown> = {};
         for (const k of order) if (k in data) ordered[k] = data[k];
         for (const k of Object.keys(data)) if (!(k in ordered)) ordered[k] = data[k];
 
         const note = await vault.write(path, ordered, body);
-        const verb = reused ? "resume" : !existing ? "start" : input.endedAt ? "end" : wasDone ? "resume" : "update";
+        const renamed = !!existing && input.name !== undefined;
+        const verb = reused ? "resume" : !existing ? "start" : input.endedAt ? "end" : wasDone ? "resume" : renamed ? "rename" : "update";
         if (input.linkInProject && verb !== "update") await linkSessionsInProject(note.belongsTo[0]);
         const commit = cfg.gitCommit
           ? await commitFile(cfg.vault, note.path, `tabbold: ${verb} session ${input.project || note.belongsTo[0] || "unsorted"}`)

@@ -112,7 +112,9 @@ export function planTidy(vault: Vault, cfg: Config): TidyPlan {
     const day = str(n.data.start_date)?.slice(0, 10);
     if (!day) continue;
     if (readBlock(n.body, TABS_START, TABS_END) === undefined) continue; // not in Tabbold's format: leave it
-    const key = `${(n.belongsTo[0] ?? "").toLowerCase()}|${day}`;
+    // Sessions with their own names stay separate: only same project, same day, same name merge.
+    const name = (typeof n.data[fields.title] === "string" ? (n.data[fields.title] as string) : "").trim().toLowerCase();
+    const key = `${(n.belongsTo[0] ?? "").toLowerCase()}|${day}|${name}`;
     sets.set(key, [...(sets.get(key) ?? []), n]);
   }
   const sessions: TidyPlan["sessions"] = [];

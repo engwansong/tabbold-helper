@@ -110,3 +110,47 @@ test("sessions: starting again the same day carries on in that day's note", asyn
   const c = await h.saveSession({ startedAt: day.getTime() + 7_200_000, project: "Backstage IDP", tabs: [] });
   assert.notEqual(c.note.path, a.note.path);
 });
+
+test("sessions: a session's own name is its title and heading; same-day reuse and tidy keep different names apart", async () => {
+  const { root, vault, h } = setup({});
+  const day = new Date(); day.setHours(9, 0, 0, 0);
+  const t = (n: number) => day.getTime() + n * 3_600_000;
+  // Named at start: title field, heading and file name use it; still belongs to the project.
+  const a = await h.saveSession({ startedAt: t(0), project: "Backstage IDP", name: "Plugin auth spike", tabs: [{ url: "https://a.example/1", title: "A" }] });
+  let n = vault.get(a.note.path)!;
+  assert.equal(n.data.title, "Plugin auth spike");
+  assert.match(n.body, /^# Plugin auth spike$/m);
+  assert.match(a.note.path, /plugin-auth-spike/);
+  assert.equal(n.belongsTo[0], "Backstage IDP");
+  assert.equal(a.session?.name, "Plugin auth spike");
+  await h.saveSession({ path: a.note.path, startedAt: t(0), endedAt: t(0.5), tabs: [{ url: "https://a.example/1", title: "A" }] });
+  // Another session the same day with a different name: a new note, not today's.
+  const b = await h.saveSession({ startedAt: t(1), project: "Backstage IDP", name: "Catalog cleanup", tabs: [{ url: "https://b.example/2", title: "B" }], reuseDay: true });
+  assert.notEqual(b.note.path, a.note.path);
+  // Same name again: carries on in that note.
+  await h.saveSession({ path: b.note.path, startedAt: t(1), endedAt: t(1.5), tabs: [{ url: "https://b.example/2", title: "B" }] });
+  const c = await h.saveSession({ startedAt: t(2), project: "Backstage IDP", name: "Catalog cleanup", tabs: [], reuseDay: true });
+  assert.equal(c.note.path, b.note.path);
+  await h.saveSession({ path: c.note.path, startedAt: t(2), endedAt: t(2.5), tabs: [] });
+  // Renaming later: title and Tabbold's heading follow; clearing goes back to the default heading.
+  await h.saveSession({ path: b.note.path, startedAt: t(1), tabs: [], name: "Catalog clean-up" });
+  n = vault.get(b.note.path)!;
+  assert.equal(n.data.title, "Catalog clean-up");
+  assert.match(n.body, /^# Catalog clean-up$/m);
+  await h.saveSession({ path: a.note.path, startedAt: t(0), tabs: [], name: "" });
+  n = vault.get(a.note.path)!;
+  assert.equal(n.data.title, undefined);
+  assert.match(n.body, /^# Session: Backstage IDP — /m);
+  // A heading you wrote yourself is left alone.
+  const own = readFileSync(join(root, b.note.path), "utf8").replace("# Catalog clean-up", "# My own heading");
+  writeFileSync(join(root, b.note.path), own);
+  await h.saveSession({ path: b.note.path, startedAt: t(1), tabs: [], name: "Catalog" });
+  assert.match(vault.get(b.note.path)!.body, /^# My own heading$/m);
+  // Overview shows the names.
+  const ov = await h.overview({});
+  const names = ov.flatMap((p) => p.sessions.map((s) => s.title)).filter(Boolean);
+  assert.ok(names.includes("Catalog"));
+  // Tidy: named sessions on the same day don't merge into each other.
+  const plan = await h.tidyVault({});
+  assert.equal(plan.sessions, 0);
+});

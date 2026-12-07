@@ -116,6 +116,12 @@ export interface SaveSessionInput {
   path?: string;
   /** Project note name. Written on create or when explicitly changed. */
   project?: string;
+  /**
+   * The session's own name (a session belongs to a project but isn't it), e.g.
+   * "Booking ryokans". Kept as the note's title and heading. undefined = leave
+   * as is; "" = unnamed again.
+   */
+  name?: string;
   /** Epoch ms. */
   startedAt: number;
   /** Epoch ms; set when the session ends. */
@@ -150,6 +156,8 @@ export interface SessionNoteState {
   path: string;
   exists: boolean;
   project?: string;
+  /** The session's own name, if it has one. */
+  name?: string;
   status?: string;
   end?: string;
   pages: SessionTab[];
@@ -165,6 +173,8 @@ export const GROUP_COLORS = ["grey", "blue", "red", "yellow", "green", "pink", "
 export interface OverviewSession {
   path: string;
   name: string;
+  /** The session's own name, if it has one (name is the file name). */
+  title?: string;
   status?: string;
   start?: string;
   end?: string;
