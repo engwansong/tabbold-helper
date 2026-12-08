@@ -104,6 +104,23 @@ export interface AiStatus {
   error?: string;
   /** e.g. "proxy, system certificates" */
   network?: string;
+  /** Shown instead of the provider id, e.g. "Tabbold Cloud's own AI server (Qwen3.5-4B)". */
+  providerLabel?: string;
+  /** The AI runs on the server operator's own machine, not an outside AI company. */
+  selfHosted?: boolean;
+}
+
+/** Ask your notes: an answer from the user's notes, with the notes it cites. */
+export interface AskNotesResult {
+  answer: string;
+  /** The notes cited, numbered as in the answer's [n] marks. */
+  sources: { n: number; path: string; title: string; url?: string; type: string }[];
+  /** How many notes were searched. */
+  searched: number;
+  method: "keywords" | "keywords+meaning";
+  /** The meaning index is full; some notes were found by keywords only. */
+  partial: boolean;
+  provider: string;
 }
 
 export interface SessionTab {
@@ -215,6 +232,19 @@ export interface SessionSummary {
   mtimeMs: number;
 }
 
+/** What a move to Tabbold Cloud covers, after cleaning. */
+export interface CloudSummary {
+  files: number;
+  bytes: number;
+  counts: { projects: number; sessions: number; pages: number; other: number };
+  /** Files that were cleaned, and how. */
+  cleaned: { path: string; changes: string[] }[];
+  /** Lines that read like instructions to an AI (kept as written). */
+  flagged: { path: string; lines: string[] }[];
+  /** Files that can't be moved, and why. */
+  rejected: { path: string; reason: string }[];
+}
+
 export interface Requests {
   ping: {
     in: Record<string, never>;
@@ -281,13 +311,28 @@ export interface Requests {
   /** Put a deleted project back exactly as it was (files and links). */
   restoreProject: { in: { id: string }; out: { project: string; restored: number; committed: boolean } };
   createProject: { in: { name: string }; out: { name: string; path: string; created: boolean; committed?: boolean } };
+  /** What moving to Tabbold Cloud would upload (Tabbold's notes only, cleaned). Sends nothing. */
+  cloudPlan: { in: Record<string, never>; out: CloudSummary };
+  /** Upload Tabbold's notes to a Tabbold Cloud account. Local files are left as they are. */
+  moveToCloud: { in: { url: string; token: string }; out: CloudSummary & { written: number; unchanged: number; kept: string[] } };
   /** Suggest projects for sessions that have none, from their pages. */
   /** `exclude`: per path, projects the user turned down for that session ("Re-organise"). */
-  suggestSessions: { in: { paths: string[]; noAi?: boolean; exclude?: Record<string, string[]> }; out: (Suggestion & { path: string })[] };
+  suggestSessions: { in: { paths: string[]; noAi?: boolean; background?: boolean; exclude?: Record<string, string[]> }; out: (Suggestion & { path: string })[] };
   /** File a (finished) session under a project; "" clears it. */
   setSessionProject: { in: { path: string; project: string }; out: { path: string; committed: boolean } };
   /** Set a project's tab-group colour (writes `tabbold_color` in its note). */
   setProjectColor: { in: { project: string; color: string }; out: { path: string; committed: boolean } };
+  /** A project's details for editing: name, colour and its description (the note's text, without Tabbold's Sessions list). */
+  projectDetails: { in: { project: string }; out: { name: string; path: string; color?: string; description: string; mtimeMs: number } };
+  /**
+   * Edit a project. Renaming moves the Project note and updates every link to it
+   * (belongs_to, related_to, [[links]] in notes, Tabbold's site rules). baseMtime
+   * guards against overwriting edits made elsewhere (CONFLICT).
+   */
+  updateProject: {
+    in: { project: string; name?: string; description?: string; color?: string; baseMtime?: number };
+    out: { name: string; path: string; renamed: boolean; relinked: string[]; committed: boolean };
+  };
   aiStatus: { in: Record<string, never>; out: AiStatus };
   aiTest: { in: Record<string, never>; out: { ok: boolean; detail: string } };
   /** Quick capture: append a quote to the page's note, creating it if needed. */
@@ -307,7 +352,9 @@ export interface Requests {
   suggestProject: { in: SuggestInput; out: Suggestion };
   /** Classify many tabs at once; AI (if allowed) is asked once per 40 pages. */
   /** `exclude`: projects (or new-project names) the user turned down for that page ("Re-organise"). */
-  suggestMany: { in: { items: { url: string; title: string; exclude?: string[] }[]; noAi?: boolean }; out: Suggestion[] };
+  askNotes: { in: { question: string; history?: { role: "user" | "assistant"; text: string }[] }; out: AskNotesResult };
+  /** background: a scheduled run (a shared Tabbold server answers clicks first). */
+  suggestMany: { in: { items: { url: string; title: string; exclude?: string[] }[]; noAi?: boolean; background?: boolean }; out: Suggestion[] };
   /** Record which project you filed a page under; may return a rule proposal. */
   feedback: {
     in: { url: string; title: string; suggested: string | null; chosen: string; source: string };

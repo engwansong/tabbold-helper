@@ -1,6 +1,6 @@
 {
   "name": "@wansong/tabbold-bridge",
-  "version": "0.31.0",
+  "version": "0.34.0",
   "private": true,
   "type": "module",
   "description": "Tabbold native messaging host: reads and writes browsing notes in a markdown vault",

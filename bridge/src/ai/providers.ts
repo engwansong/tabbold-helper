@@ -199,7 +199,8 @@ export function openaiCompatible(baseUrl: string, apiKey?: string, timeoutMs = D
       );
       const content = data?.choices?.[0]?.message?.content;
       if (typeof content !== "string") throw new Error("AI response had no content");
-      const json = content.replace(/^```(?:json)?\s*|\s*```$/g, "");
+      // Reasoning models (Qwen3.5 with thinking on) can put a <think>…</think> block first.
+      const json = content.replace(/<think>[\s\S]*?<\/think>/g, "").trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
       try {
         return {
           value: JSON.parse(json),
@@ -208,6 +209,38 @@ export function openaiCompatible(baseUrl: string, apiKey?: string, timeoutMs = D
       } catch {
         throw new Error("AI response was not valid JSON");
       }
+    },
+  };
+}
+
+/** Turns text into vectors for search by meaning (Ask your notes). */
+export interface Embedder {
+  name: string;
+  /** Unit-length vectors, `dims` long, one per text. */
+  embed(texts: string[], signal?: AbortSignal): Promise<number[][]>;
+}
+
+/**
+ * An OpenAI-compatible /embeddings endpoint (llama.cpp --embedding, Ollama, …).
+ * Vectors are cut to `dims` and re-normalised: Qwen3-Embedding is trained so
+ * its first dimensions carry the meaning (Matryoshka), which keeps the index small.
+ */
+export function openaiEmbedder(baseUrl: string, model: string, apiKey?: string, dims = 256, timeoutMs = 120_000): Embedder {
+  return {
+    name: "openai-compatible-embeddings",
+    async embed(texts, signal) {
+      if (!texts.length) return [];
+      const data = await post(`${baseUrl.replace(/\/$/, "")}/embeddings`, apiKey ? { authorization: `Bearer ${apiKey}` } : {}, { model, input: texts }, timeoutMs, signal);
+      const rows = Array.isArray(data?.data) ? data.data : [];
+      if (rows.length !== texts.length) throw new Error("Embedding service returned the wrong number of vectors");
+      return [...rows]
+        .sort((a: { index?: number }, b: { index?: number }) => (a.index ?? 0) - (b.index ?? 0))
+        .map((r: { embedding?: unknown }) => {
+          if (!Array.isArray(r.embedding) || !r.embedding.length) throw new Error("Embedding service returned no vector");
+          const v = (r.embedding as number[]).slice(0, dims);
+          const n = Math.hypot(...v) || 1;
+          return v.map((x) => x / n);
+        });
     },
   };
 }

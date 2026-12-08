@@ -1,7 +1,7 @@
 import { GROUP_COLORS, type OverviewProject, type OverviewSession } from "./api.ts";
 import type { Op, PageContext, Requests, ResponseMsg, SavePageNoteInput, SaveResult, SaveSessionInput, SessionNoteState } from "./api.ts";
 import { AiService, cleanProjectName, type OpContext } from "./ai/service.ts";
-import { CancelledError, type Provider } from "./ai/providers.ts";
+import { CancelledError, type Embedder, type Provider } from "./ai/providers.ts";
 import { RULES_PATH } from "./ai/rules.ts";
 import type { Config } from "./config.ts";
 import { commitFile, commitFiles } from "./git.ts";
@@ -37,9 +37,10 @@ import { firstHeading, link, wikilinks } from "./vault/markdown.ts";
 import { normalizeUrl, safe, slugify } from "./vault/paths.ts";
 import { DIGEST_TYPE, newDigestBody, removeEntry, upsertEntry, type DigestEntry } from "./digest.ts";
 import { applyTidy, planTidy, undoTidy } from "./tidy.ts";
+import { planCloudMove, uploadPlan, type CloudPlan } from "./cloud.ts";
 import { ConflictError, type Note, type NoteRef, type Vault } from "./vault/vault.ts";
 
-export const VERSION = "0.31.0";
+export const VERSION = "0.34.0";
 
 type Handlers = { [K in Op]: (args: Requests[K]["in"], ctx?: OpContext) => Promise<Requests[K]["out"]> };
 
@@ -105,10 +106,18 @@ export function cancelAll(handlers: Handlers): void {
   for (const f of registryOf(handlers).values()) f.ctrl.abort();
 }
 
-export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Provider; vaultLabel?: string } = {}): Handlers {
+export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Provider; embedder?: Embedder; vaultLabel?: string; queue?: <T>(fn: () => Promise<T>, signal?: AbortSignal) => Promise<T> } = {}): Handlers {
   const inflight: Registry = new Map();
   const { fields, types } = vault.profile;
   const str = (v: unknown) => (typeof v === "string" ? v : v instanceof Date ? v.toISOString().slice(0, 16) : undefined);
+
+  function projectNote(project: string): Note {
+    const key = project.replace(/^\[\[|\]\]$/g, "").trim();
+    const r = vault.resolve(key);
+    const n = r && vault.get(r.path);
+    if (!n || n.type?.toLowerCase() !== types.project.toLowerCase()) throw badRequest(`No Project note named ${key}`);
+    return n;
+  }
 
   /** A Session note as it is on disk now (call after vault.refresh). */
   function noteState(path: string, startedAt?: number): SessionNoteState {
@@ -150,7 +159,8 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
       return { ...p, lastActiveMs: best?.ms, lastActiveWhy: best?.why };
     });
   }
-  const ai = new AiService(vault, cfg, opts.provider);
+  const ai = new AiService(vault, cfg, opts.provider, opts.queue);
+  if (opts.embedder) ai.embedOverride = opts.embedder;
   const writeLock = mutex();
 
   /**
@@ -567,6 +577,23 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
       });
     },
 
+    async cloudPlan(_input, ctx) {
+      ctx?.progress?.("Checking your notes");
+      return summarise(await planCloudMove(vault));
+    },
+
+    async moveToCloud(input, ctx) {
+      if (typeof input?.url !== "string" || typeof input?.token !== "string" || !/^tbk_[A-Za-z0-9_-]{20,}$/.test(input.token)) {
+        throw badRequest("A Tabbold Cloud address and access token are needed");
+      }
+      ctx?.progress?.("Checking your notes");
+      const plan = await planCloudMove(vault);
+      if (plan.files.length === 0) throw badRequest("There are no Tabbold notes to move yet");
+      const up = await uploadPlan(plan, input.url, input.token, (s) => ctx?.progress?.(s), ctx?.signal);
+      const sum = summarise(plan);
+      return { ...sum, rejected: [...sum.rejected, ...up.rejected], written: up.written, unchanged: up.unchanged, kept: up.kept };
+    },
+
     async deletedProjects() {
       const dir = join(cfg.vault, ".tabbold", "trash");
       const ids = await readdir(dir).catch(() => [] as string[]);
@@ -647,6 +674,82 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
           ? await commitFile(cfg.vault, note.path, `tabbold: file session under ${project || "(none)"}`)
           : { committed: false };
         return { path: note.path, committed: commit.committed };
+      });
+    },
+
+    async projectDetails({ project }) {
+      requireString(project, "project");
+      await vault.refresh(true);
+      const p = projectNote(project);
+      return { name: p.name, path: p.path, color: typeof p.data.tabbold_color === "string" ? p.data.tabbold_color : undefined, description: splitProjectBody(p.body).description, mtimeMs: p.mtimeMs };
+    },
+
+    async updateProject({ project, name, description, color, baseMtime }) {
+      requireString(project, "project");
+      if (color !== undefined && !(GROUP_COLORS as readonly string[]).includes(color)) throw badRequest(`color must be one of ${GROUP_COLORS.join(", ")}`);
+      if (description !== undefined && (typeof description !== "string" || description.length > 200_000)) throw badRequest("description must be text");
+      return writeLock(async () => {
+        await vault.refresh(true);
+        const p = projectNote(project);
+        const newName = name === undefined ? p.name : cleanProjectName(String(name));
+        if (!newName) throw badRequest("The project needs a name");
+        const renamed = newName !== p.name;
+        if (renamed) {
+          const clash = vault.resolve(newName);
+          if (clash && clash.path !== p.path) throw badRequest(`There's already a note called “${newName}”`);
+        }
+        // The note itself: heading follows the name if it was the name; description replaces the text.
+        const parts = splitProjectBody(p.body);
+        const heading = parts.heading === undefined || parts.heading === p.name || parts.heading === p.title ? newName : parts.heading;
+        const body =
+          `# ${heading}\n\n` +
+          (description !== undefined ? description.replace(/\r\n?/g, "\n").trim() : parts.description) +
+          "\n" +
+          (parts.sessions ? `\n${parts.sessions}\n` : "");
+        const data: Record<string, unknown> = { ...p.data, ...(color ? { tabbold_color: color } : {}) };
+        if (data[fields.title] === p.name || data[fields.title] === p.title) data[fields.title] = newName;
+        const dir = p.path.includes("/") ? p.path.slice(0, p.path.lastIndexOf("/") + 1) : "";
+        const newPath = renamed ? `${dir}${safeFileName(newName)}.md` : p.path;
+        const changed = new Set<string>([p.path, newPath]);
+        await vault.write(p.path, data, body, baseMtime);
+        if (renamed) {
+          if (existsSync(join(cfg.vault, newPath)) && newPath.toLowerCase() !== p.path.toLowerCase()) throw badRequest(`${newPath} already exists`);
+          await mkdir(dirname(join(cfg.vault, newPath)), { recursive: true });
+          await rename(join(cfg.vault, p.path), join(cfg.vault, newPath));
+          await vault.refresh(true);
+          // Every link to the old name, in frontmatter and in text.
+          const olds = [...new Set([p.name, p.title])].filter(Boolean);
+          const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const re = new RegExp(`\\[\\[(${olds.map(esc).join("|")})(\\]\\]|\\||#)`, "gi");
+          const fix = (v: unknown): unknown =>
+            typeof v === "string"
+              ? v.replace(re, (_m, _o, end: string) => `[[${newName}${end}`)
+              : Array.isArray(v)
+                ? v.map(fix)
+                : v && typeof v === "object" && !(v instanceof Date)
+                  ? Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, fix(x)]))
+                  : v;
+          for (const r of vault.all()) {
+            if (r.path === newPath) continue;
+            const n = vault.get(r.path);
+            if (!n) continue;
+            re.lastIndex = 0;
+            const raw = JSON.stringify(n.data) + n.body;
+            if (!re.test(raw)) continue;
+            re.lastIndex = 0;
+            const nd: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(n.data)) nd[k] = fix(v);
+            await vault.write(n.path, nd, n.body.replace(re, (_m, _o, end: string) => `[[${newName}${end}`));
+            changed.add(n.path);
+          }
+        }
+        await vault.refresh(true);
+        const commit = cfg.gitCommit
+          ? await commitFiles(cfg.vault, [...changed], renamed ? `tabbold: rename project ${p.name} → ${newName}` : `tabbold: edit project ${p.name}`)
+          : { committed: false };
+        changed.delete(p.path);
+        changed.delete(newPath);
+        return { name: newName, path: newPath, renamed, relinked: [...changed], committed: commit.committed };
       });
     },
 
@@ -806,6 +909,18 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
       if (typeof input.text !== "string" || input.text.trim().length < 40) throw badRequest("Not enough page text to summarise");
       await vault.refresh(); // pick up AI policy edits
       return ai.summarisePage({ url: input.url, title: String(input.title ?? ""), text: input.text }, ctx);
+    },
+
+    async askNotes(input, ctx) {
+      const question = typeof input?.question === "string" ? input.question.trim() : "";
+      if (!question) throw badRequest("question is required");
+      const history = Array.isArray(input.history)
+        ? input.history
+            .filter((t) => (t?.role === "user" || t?.role === "assistant") && typeof t.text === "string")
+            .slice(-6)
+            .map((t) => ({ role: t.role, text: t.text.slice(0, 2000) }))
+        : [];
+      return ai.askNotes({ question: question.slice(0, 500), history }, ctx);
     },
 
     async askTabs(input, ctx) {
@@ -1048,6 +1163,42 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
   }
   Object.defineProperty(handlers, REGISTRY, { value: inflight, enumerable: false });
   return handlers;
+}
+
+/** A Project note's text, split into its heading, your description and Tabbold's Sessions list. */
+function splitProjectBody(body: string): { heading?: string; description: string; sessions?: string } {
+  let rest = body.replace(/\r\n?/g, "\n");
+  let sessions: string | undefined;
+  const s = rest.indexOf(PROJECT_SESSIONS_START);
+  const e = rest.indexOf(PROJECT_SESSIONS_END, s + 1);
+  if (s !== -1 && e !== -1) {
+    // Include the "## Sessions" heading Tabbold put above it.
+    const before = rest.slice(0, s);
+    const h = before.match(/\n?## Sessions\s*\n+$/);
+    const from = h ? s - h[0].length : s;
+    sessions = `## Sessions\n\n${rest.slice(s, e + PROJECT_SESSIONS_END.length)}`;
+    rest = rest.slice(0, from) + rest.slice(e + PROJECT_SESSIONS_END.length);
+  }
+  const m = /^\s*# (.+)\n?/.exec(rest);
+  const heading = m ? m[1].trim() : undefined;
+  if (m) rest = rest.slice(m[0].length);
+  return { heading, description: rest.trim(), sessions };
+}
+
+/** A note file name from a project name (no path separators or reserved characters). */
+function safeFileName(name: string): string {
+  return name.replace(/[\\/:*?"<>|#^[\]]/g, " ").replace(/\s+/g, " ").trim().slice(0, 100) || "Project";
+}
+
+function summarise(plan: CloudPlan) {
+  return {
+    files: plan.files.length,
+    bytes: plan.bytes,
+    counts: plan.counts,
+    cleaned: plan.files.filter((f) => f.changes.length).map((f) => ({ path: f.path, changes: f.changes })),
+    flagged: plan.files.filter((f) => f.flagged.length).map((f) => ({ path: f.path, lines: f.flagged })),
+    rejected: plan.rejected,
+  };
 }
 
 export async function dispatch(handlers: Handlers, msg: unknown, send?: (m: unknown) => void, signal?: AbortSignal): Promise<ResponseMsg> {

@@ -24,6 +24,17 @@ export interface AiConfig {
   timeoutMs?: number;
   /** Pages per AI call when organising tabs. Default 40 for Anthropic, 8 for openai-compatible. */
   batchSize?: number;
+  /**
+   * Search by meaning for Ask your notes: an OpenAI-compatible /embeddings
+   * endpoint and model (e.g. llama.cpp --embedding with Qwen3-Embedding-0.6B).
+   * Absent: Ask your notes uses keyword search only.
+   */
+  embedBaseUrl?: string;
+  embedModel?: string;
+  /** What to call the AI in the consent card, e.g. "Tabbold Cloud's own AI server (Qwen3.5-4B)". */
+  providerLabel?: string;
+  /** The server checked at start-up that the AI runs on its own private network (no outside AI company). */
+  selfHosted?: boolean;
 }
 
 /** Effective timeout / batch size for this config, with sane bounds. */

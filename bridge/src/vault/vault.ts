@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { rank, tokens, type SearchDoc } from "../notesearch.ts";
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { firstHeading, parse, stringify, wikilinks, type Frontmatter } from "./markdown.ts";
@@ -246,27 +247,22 @@ export class Vault {
   }
 
   search(q: string, limit = 20): (NoteRef & { snippet: string; score: number })[] {
-    const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
-    if (terms.length === 0) return [];
-    const results: (NoteRef & { snippet: string; score: number })[] = [];
+    const docs: SearchDoc[] = [];
     for (const e of this.entries.values()) {
-      const title = e.title.toLowerCase();
-      const body = e.body.toLowerCase();
-      let score = 0;
-      let ok = true;
-      for (const term of terms) {
-        const inTitle = title.includes(term) || e.name.toLowerCase().includes(term);
-        const count = countOf(body, term);
-        if (!inTitle && count === 0) {
-          ok = false;
-          break;
-        }
-        score += (inTitle ? 10 : 0) + Math.min(count, 5);
-      }
-      if (!ok) continue;
-      results.push({ ...toRef(e), score, snippet: snippet(e.body, terms[0]) });
+      docs.push({
+        id: e.path,
+        fields: [
+          { text: `${e.title} ${e.name}`, weight: 3 },
+          { text: e.body, weight: 1 },
+          ...(e.url ? [{ text: e.url.replace(/^https?:\/\//, "").replace(/[/?#&=._-]+/g, " "), weight: 1 }] : []),
+        ],
+      });
     }
-    return results.sort((a, b) => b.score - a.score).slice(0, limit);
+    const words = tokens(q);
+    return rank(docs, q, limit).map((r) => {
+      const e = this.entries.get(r.id)!;
+      return { ...toRef(e), score: Math.round(r.score * 100) / 100, snippet: snippetFor(e.body, words) };
+    });
   }
 
   /**
@@ -354,6 +350,22 @@ function countOf(hay: string, needle: string): number {
   let n = 0;
   for (let i = hay.indexOf(needle); i !== -1; i = hay.indexOf(needle, i + needle.length)) n++;
   return n;
+}
+
+/** The body around the first word of the query it contains (stemmed words match their forms). */
+function snippetFor(body: string, words: string[], radius = 60): string {
+  const lower = body.toLowerCase();
+  let at = -1;
+  let len = 0;
+  for (const w of words) {
+    const i = lower.indexOf(w);
+    if (i !== -1 && (at === -1 || i < at)) {
+      at = i;
+      len = w.length;
+    }
+  }
+  const text = at === -1 ? body.slice(0, radius * 2) : body.slice(Math.max(0, at - radius), at + len + radius);
+  return text.replace(/\s+/g, " ").trim();
 }
 
 function snippet(body: string, term: string, radius = 60): string {
