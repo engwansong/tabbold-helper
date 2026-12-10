@@ -40,7 +40,7 @@ import { applyTidy, planTidy, undoTidy } from "./tidy.ts";
 import { planCloudMove, uploadPlan, type CloudPlan } from "./cloud.ts";
 import { ConflictError, type Note, type NoteRef, type Vault } from "./vault/vault.ts";
 
-export const VERSION = "0.34.0";
+export const VERSION = "0.37.0";
 
 type Handlers = { [K in Op]: (args: Requests[K]["in"], ctx?: OpContext) => Promise<Requests[K]["out"]> };
 
@@ -106,7 +106,7 @@ export function cancelAll(handlers: Handlers): void {
   for (const f of registryOf(handlers).values()) f.ctrl.abort();
 }
 
-export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Provider; embedder?: Embedder; vaultLabel?: string; queue?: <T>(fn: () => Promise<T>, signal?: AbortSignal) => Promise<T> } = {}): Handlers {
+export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Provider; embedder?: Embedder; vaultLabel?: string; queue?: <T>(fn: () => Promise<T>, signal?: AbortSignal, kind?: "chat" | "embed") => Promise<T>; onAi?: (ai: AiService) => void } = {}): Handlers {
   const inflight: Registry = new Map();
   const { fields, types } = vault.profile;
   const str = (v: unknown) => (typeof v === "string" ? v : v instanceof Date ? v.toISOString().slice(0, 16) : undefined);
@@ -161,6 +161,7 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
   }
   const ai = new AiService(vault, cfg, opts.provider, opts.queue);
   if (opts.embedder) ai.embedOverride = opts.embedder;
+  opts.onAi?.(ai);
   const writeLock = mutex();
 
   /**
@@ -920,7 +921,14 @@ export function createHandlers(vault: Vault, cfg: Config, opts: { provider?: Pro
             .slice(-6)
             .map((t) => ({ role: t.role, text: t.text.slice(0, 2000) }))
         : [];
-      return ai.askNotes({ question: question.slice(0, 500), history }, ctx);
+      const tabs = Array.isArray(input.tabs)
+        ? input.tabs
+            .filter((t) => typeof t?.id === "string" && typeof t.url === "string" && /^https?:\/\//i.test(t.url))
+            .slice(0, 80)
+            .map((t) => ({ id: t.id.slice(0, 16), url: t.url, title: String(t.title ?? ""), ...(typeof t.group === "string" ? { group: t.group } : {}), ...(t.current === true ? { current: true } : {}) }))
+        : undefined;
+      const project = typeof input.context?.project === "string" ? input.context.project : undefined;
+      return ai.askNotes({ question: question.slice(0, 500), history, tabs, ...(project ? { context: { project } } : {}) }, ctx);
     },
 
     async askTabs(input, ctx) {

@@ -13,6 +13,11 @@ export interface AiConfig {
   summaryModel: string;
   /** API base URL. Anthropic default https://api.anthropic.com; for Ollama e.g. http://localhost:11434/v1 */
   baseUrl?: string;
+  /**
+   * openai-compatible only: a separate server for classifyModel (Organise,
+   * Autopilot, Ask your tabs), e.g. a smaller, faster model. Default: baseUrl.
+   */
+  classifyBaseUrl?: string;
   /** Max AI calls per local day. */
   dailyCap: number;
   /** Include your own session notes in summary prompts (default false: titles + URLs only). */
@@ -31,10 +36,12 @@ export interface AiConfig {
    */
   embedBaseUrl?: string;
   embedModel?: string;
-  /** What to call the AI in the consent card, e.g. "Tabbold Cloud's own AI server (Qwen3.5-4B)". */
+  /** What to call the AI in the consent card, e.g. "Ministral 3 14B, run by DigitalOcean". */
   providerLabel?: string;
-  /** The server checked at start-up that the AI runs on its own private network (no outside AI company). */
-  selfHosted?: boolean;
+  /** The server checked at start-up that the AI runs inside its own hosting provider: no AI company sees the data, and the AI keeps none of it. */
+  noAiCompany?: boolean;
+  /** Short prompts and fewer note passages, for a small model on CPU. Default: on for openai-compatible. */
+  compactPrompts?: boolean;
 }
 
 /** Effective timeout / batch size for this config, with sane bounds. */

@@ -104,22 +104,42 @@ export interface AiStatus {
   error?: string;
   /** e.g. "proxy, system certificates" */
   network?: string;
-  /** Shown instead of the provider id, e.g. "Tabbold Cloud's own AI server (Qwen3.5-4B)". */
+  /** Shown instead of the provider id, e.g. "Ministral 3 14B, run by DigitalOcean". */
   providerLabel?: string;
-  /** The AI runs on the server operator's own machine, not an outside AI company. */
+  /** The AI runs inside the server's hosting provider: no AI company (OpenAI, Anthropic, Google, DeepSeek…) sees the data, and the AI keeps none of it. */
+  noAiCompany?: boolean;
+  /** Old servers (self-hosted model): treated like noAiCompany. */
   selfHosted?: boolean;
 }
 
 /** Ask your notes: an answer from the user's notes, with the notes it cites. */
+/** An open tab sent with a question: title and address only. */
+export interface AskTab {
+  /** The caller's id for it; answers cite it as [tab:<id>]. */
+  id: string;
+  url: string;
+  title: string;
+  group?: string;
+  /** The tab the person is looking at. */
+  current?: boolean;
+}
+
 export interface AskNotesResult {
+  /** Cites notes as [n] and open tabs as [tab:<id>]. */
   answer: string;
   /** The notes cited, numbered as in the answer's [n] marks. */
   sources: { n: number; path: string; title: string; url?: string; type: string }[];
+  /** Ids of the open tabs that fit, cited ones first (helpers before 0.37 leave this out). */
+  tabs?: string[];
+  /** Tabs not sent because their site's AI policy is "never". */
+  omitted?: number;
   /** How many notes were searched. */
   searched: number;
   method: "keywords" | "keywords+meaning";
   /** The meaning index is full; some notes were found by keywords only. */
   partial: boolean;
+  /** Still building the meaning index (a first question on a big vault): searched partly by words only. */
+  indexing?: boolean;
   provider: string;
 }
 
@@ -352,7 +372,11 @@ export interface Requests {
   suggestProject: { in: SuggestInput; out: Suggestion };
   /** Classify many tabs at once; AI (if allowed) is asked once per 40 pages. */
   /** `exclude`: projects (or new-project names) the user turned down for that page ("Re-organise"). */
-  askNotes: { in: { question: string; history?: { role: "user" | "assistant"; text: string }[] }; out: AskNotesResult };
+  /**
+   * Ask: answer from your notes and, if given, your open tabs (titles and addresses only;
+   * "never" sites are left out). Cites notes as [n] and tabs as [tab:<id>].
+   */
+  askNotes: { in: { question: string; history?: { role: "user" | "assistant"; text: string }[]; tabs?: AskTab[]; context?: { project?: string } }; out: AskNotesResult };
   /** background: a scheduled run (a shared Tabbold server answers clicks first). */
   suggestMany: { in: { items: { url: string; title: string; exclude?: string[] }[]; noAi?: boolean; background?: boolean }; out: Suggestion[] };
   /** Record which project you filed a page under; may return a rule proposal. */

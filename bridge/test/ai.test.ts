@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { getApiKey } from "../src/ai/keys.ts";
 import { isPrivateHost, levelFor, loadPolicy, redactUrl } from "../src/ai/policy.ts";
 import { anthropic, networkError, openaiCompatible, openaiEmbedder, probe, type Embedder, type JsonRequest, type Provider } from "../src/ai/providers.ts";
-import { renderSummary } from "../src/ai/service.ts";
+import { renderSummary, type AiService } from "../src/ai/service.ts";
 import { aiLimits, AI_DEFAULTS, type Config } from "../src/config.ts";
-import { createHandlers, dispatch } from "../src/ops.ts";
+import { createHandlers, dispatch, VERSION } from "../src/ops.ts";
 import { readBlock, SUMMARY_END, SUMMARY_START } from "../src/session.ts";
 import { tolaria } from "../src/vault/profile.ts";
 import { Vault } from "../src/vault/vault.ts";
@@ -391,6 +391,40 @@ test("Ask your notes: finds passages by keyword, answers from them, cites only n
   assert.ok(!r.sources.some((x) => x.path === "web/secret.md"));
 });
 
+test("Ask: open tabs go with the question (titles and addresses, never \"never\" sites) and are cited by the caller's ids", async () => {
+  const fake = fakeProvider({ answer: "Your hotel note [1] and the open ryokan guide [t2]; also [t9] and [t1, 3].", cited: [1], tabs: ["t2", "t1", "t7", "x"] });
+  const { h } = setup({ provider: fake, extra: notesVault });
+  const r = await h.askNotes({
+    question: "what do I have for the Japan trip",
+    tabs: [
+      { id: "a7", url: "https://secret.example.com/salary?id=42", title: "Salary review" },
+      { id: "a1", url: "https://wander.example.org/kyoto?ref=mail", title: "Kyoto temples", current: true },
+      { id: "a2", url: "https://wander.example.org/ryokan", title: "Ryokan guide", group: "Japan" },
+    ],
+  });
+  const prompt = fake.calls[0].user;
+  assert.match(prompt, /<open_tabs>/);
+  assert.match(prompt, /t1 \| Kyoto temples \| https:\/\/wander\.example\.org\/kyoto \| the page they're on/);
+  assert.match(prompt, /t2 \| Ryokan guide .*group: Japan/);
+  // "never" sites aren't sent; addresses go without their query.
+  assert.doesNotMatch(prompt, /Salary review|ref=mail/);
+  assert.equal(r.omitted, 1);
+  // [tN] become the caller's ids; unknown ones are dropped.
+  assert.match(r.answer, /\[tab:a2\]/);
+  assert.match(r.answer, /\[tab:a1, 3\]|\[tab:a1\]/);
+  assert.doesNotMatch(r.answer, /t9|\[t\d/);
+  assert.deepEqual(r.tabs, ["a2", "a1"]);
+});
+
+test("Ask: with no matching notes, open tabs alone still get an answer", async () => {
+  const fake = fakeProvider({ answer: "The open ryokan guide [t1].", tabs: ["t1"] });
+  const { h } = setup({ provider: fake, extra: notesVault });
+  const r = await h.askNotes({ question: "zzzqqq ryokan", tabs: [{ id: "a1", url: "https://wander.example.org/ryokan", title: "Ryokan guide" }] });
+  assert.equal(fake.calls.length, 1);
+  assert.deepEqual(r.tabs, ["a1"]);
+  assert.equal(r.sources.length, 0);
+});
+
 test("Ask your notes: nothing matching → no AI call; AI off → refused", async () => {
   const fake = fakeProvider();
   const { h } = setup({ provider: fake, extra: notesVault });
@@ -451,6 +485,31 @@ test("openaiEmbedder: cuts to 256 dimensions, normalises, keeps order", async ()
     assert.ok(Math.abs(Math.hypot(...v[0]) - 1) < 1e-9);
   } finally {
     srv.close();
+  }
+});
+
+test("two self-hosted models: filing tabs goes to the small one, Ask your notes to the main one; prompts are compact", async () => {
+  const hits: { server: string; model: string; system: string }[] = [];
+  const mk = (server: string) =>
+    mockServer((_path, _h, body) => {
+      hits.push({ server, model: body.model, system: body.messages[0].content });
+      return { body: { choices: [{ message: { content: server === "small" ? '{"results":[{"page":1,"project":"Tabbold","confidence":0.9}]}' : '{"answer":"Booked [1].","cited":[1]}' } }] } };
+    });
+  const small = await mk("small");
+  const big = await mk("big");
+  try {
+    const { h } = setup({
+      ai: { provider: "openai-compatible", baseUrl: big.url + "/v1", classifyBaseUrl: small.url + "/v1", classifyModel: "qwen3.5-2b", summaryModel: "qwen3.5-4b" },
+      extra: notesVault,
+    });
+    await h.suggestMany({ items: [{ url: "https://example.net/q", title: "Something" }] });
+    await h.askNotes({ question: "what hotel did I book" });
+    assert.deepEqual(hits.map((x) => [x.server, x.model]), [["small", "qwen3.5-2b"], ["big", "qwen3.5-4b"]]);
+    // Compact project cards for small models: "about" is at most 120 characters.
+    for (const line of hits[0].system.split("\n").filter((l) => l.trimStart().startsWith("about:"))) assert.ok(line.length <= 130, line);
+  } finally {
+    small.close();
+    big.close();
   }
 });
 
@@ -875,4 +934,74 @@ test("askTabs: picks come back checked; 'never' sites stay out; summaries only f
   assert.doesNotMatch(call.user, /token=abc|Secret summary|bank\.example|chrome:/);
   assert.match(call.system, /untrusted data/);
   await assert.rejects(h.askTabs({ question: " ", items: [] }), /question is required/);
+});
+
+test("Ask your notes: a slow first index answers in time, then finishes in the background", async () => {
+  const { NOTES_INDEX_BUDGET_MS } = await import("../src/ai/service.ts");
+  let ai: AiService | undefined;
+  let now = Date.now();
+  const realNow = Date.now;
+  // Each embedding call "takes" longer than the whole budget for a question.
+  const embedder: Embedder = {
+    name: "slow",
+    async embed(texts) {
+      now += NOTES_INDEX_BUDGET_MS + 1;
+      return texts.map(() => [1, 0]);
+    },
+  };
+  Date.now = () => now;
+  try {
+    const { root, vault } = setup({ extra: notesVault });
+    const many: Record<string, string> = {};
+    for (let i = 0; i < 30; i++) many[`notes/n${i}.md`] = `# Note ${i}\n\nSomething about topic ${i}.\n`;
+    for (const [p, body] of Object.entries(many)) {
+      mkdirSync(join(root, dirname(p)), { recursive: true });
+      writeFileSync(join(root, p), body);
+    }
+    await vault.refresh(true);
+    const cfg = { vault: root, gitCommit: false, webFolder: "web", sessionFolder: "sessions", profile: "tolaria", stateDir: mkdtempSync(join(tmpdir(), "tabbold-state-")), ai: { provider: "anthropic", classifyModel: "a", summaryModel: "b", dailyCap: 50, summaryIncludesNotes: false } } as Config;
+    const h = createHandlers(vault, cfg, { provider: fakeProvider({ answer: "ok", cited: [] }, { answer: "ok", cited: [] }), embedder, onAi: (x) => (ai = x) });
+    const r = await h.askNotes({ question: "topic 3" });
+    assert.equal(r.indexing, true, "answered before the index was complete");
+    const bg = await ai!.indexNotesInBackground();
+    assert.ok(bg && bg.embedded > 0);
+    // Everything is indexed now: the next question doesn't wait for indexing.
+    const r2 = await h.askNotes({ question: "topic 3" });
+    assert.ok(!r2.indexing);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("Ask your notes: no background indexing until the person has asked once (consent)", async () => {
+  let ai: AiService | undefined;
+  let calls = 0;
+  const embedder: Embedder = { name: "e", async embed(texts) { calls++; return texts.map(() => [1, 0]); } };
+  const { root, vault } = setup({ extra: notesVault });
+  const cfg = { vault: root, gitCommit: false, webFolder: "web", sessionFolder: "sessions", profile: "tolaria", stateDir: mkdtempSync(join(tmpdir(), "tabbold-state-")), ai: { provider: "anthropic", classifyModel: "a", summaryModel: "b", dailyCap: 50, summaryIncludesNotes: false } } as Config;
+  createHandlers(vault, cfg, { provider: fakeProvider(), embedder, onAi: (x) => (ai = x) });
+  assert.equal(await ai!.indexNotesInBackground(), null);
+  assert.equal(calls, 0);
+});
+
+test("Ask your notes on a server: a question indexes only briefly; the background does the rest", async () => {
+  let ai: AiService | undefined;
+  let calls = 0;
+  const embedder: Embedder = { name: "e", async embed(texts) { calls++; return texts.map(() => [1, 0]); } };
+  const { root, vault } = setup({ extra: notesVault });
+  const cfg = { vault: root, gitCommit: false, webFolder: "web", sessionFolder: "sessions", profile: "tolaria", stateDir: mkdtempSync(join(tmpdir(), "tabbold-state-")), ai: { provider: "anthropic", classifyModel: "a", summaryModel: "b", dailyCap: 50, summaryIncludesNotes: false } } as Config;
+  const h = createHandlers(vault, cfg, { provider: fakeProvider({ answer: "ok", cited: [] }), embedder, onAi: (x) => { ai = x; x.backgroundIndexing = true; } });
+  const r = await h.askNotes({ question: "hotel" });
+  // A small vault is indexed within the question's few seconds; the index exists for the background.
+  assert.equal(r.indexing, false);
+  assert.ok(calls >= 2, "the notes and the question were embedded");
+  const bg = await ai!.indexNotesInBackground();
+  assert.ok(bg && bg.embedded === 0, "nothing left for the background");
+});
+
+test("the helper's VERSION matches the packages' version (bump both together)", () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+  const manifest = JSON.parse(readFileSync(new URL("../../extension/static/manifest.json", import.meta.url), "utf8")) as { version: string };
+  assert.equal(VERSION, pkg.version);
+  assert.equal(manifest.version, pkg.version);
 });

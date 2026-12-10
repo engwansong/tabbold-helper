@@ -2,7 +2,7 @@
 // vectors, kept in the state folder (never in the vault), updated only for notes
 // that changed. Vectors are stored as base64 Float32 to keep the file small.
 
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Embedder } from "./providers.ts";
 
@@ -54,8 +54,18 @@ export class NoteIndex {
     await rename(tmp, this.file);
   }
 
+  /** Whether an index was ever built here (only after the person allowed Ask your notes). */
+  async exists(): Promise<boolean> {
+    try {
+      await stat(this.file);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Bring the index up to date: embed new or changed notes, forget removed ones. */
-  async update(notes: IndexInput[], embedder: Embedder, opts: { signal?: AbortSignal; progress?: (s: string) => void; prefix?: (passage: string, path: string) => string } = {}): Promise<{ embedded: number; partial: boolean }> {
+  async update(notes: IndexInput[], embedder: Embedder, opts: { signal?: AbortSignal; progress?: (s: string) => void; prefix?: (passage: string, path: string) => string; deadline?: number; batchSize?: number } = {}): Promise<{ embedded: number; partial: boolean; unfinished: boolean }> {
     const d = await this.load();
     const want = new Set(notes.map((n) => n.path));
     let changed = false;
@@ -70,6 +80,7 @@ export class NoteIndex {
     const todo = notes.filter((n) => d.notes[n.path]?.mtime !== n.mtime);
     let embedded = 0;
     let partial = false;
+    let unfinished = false;
     const batch: { path: string; mtime: number; text: string; i: number; of: number }[] = [];
     const flush = async () => {
       if (!batch.length) return;
@@ -88,6 +99,11 @@ export class NoteIndex {
       await this.save(); // progress survives an interrupted first build
     };
     for (const n of todo) {
+      // Out of time (a question is waiting): stop at a note boundary; the next call carries on.
+      if (opts.deadline && Date.now() > opts.deadline) {
+        unfinished = true;
+        break;
+      }
       const old = d.notes[n.path]?.vecs.length ?? 0;
       if (total - old + n.passages.length > NoteIndex.MAX_PASSAGES) {
         partial = true;
@@ -95,14 +111,15 @@ export class NoteIndex {
       }
       total += n.passages.length - old;
       n.passages.forEach((text, i) => batch.push({ path: n.path, mtime: n.mtime, text: opts.prefix ? opts.prefix(text, n.path) : text, i, of: n.passages.length }));
-      if (batch.length >= 16) {
+      if (batch.length >= (opts.batchSize ?? 16)) {
         opts.progress?.(`indexing your notes (${embedded + batch.length} passages)`);
         await flush();
       }
     }
     await flush();
-    if (changed) await this.save();
-    return { embedded, partial };
+    // Saved even when nothing was embedded yet: the file is what lets background indexing start.
+    if (changed || !(await this.exists())) await this.save();
+    return { embedded, partial, unfinished };
   }
 
   /** The passages closest in meaning to the query vector. */

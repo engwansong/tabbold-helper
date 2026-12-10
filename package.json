@@ -1,6 +1,6 @@
 {
   "name": "tabbold-helper",
-  "version": "0.34.0",
+  "version": "0.37.0",
   "private": true,
   "description": "The Tabbold helper: saves Tabbold's notes and sessions as Markdown in a folder you choose.",
   "license": "MIT",
